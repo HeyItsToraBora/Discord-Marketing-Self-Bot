@@ -1,0 +1,13 @@
+{
+  "name": "discord-optin-dm-bot",
+  "version": "1.0.0",
+  "description": "Discord bot that DMs opted-in members with a promo message, with blocked/priority roles, delay and end-of-run report.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.22.0",
+    "dotenv": "^16.4.5"
+  }
+}
