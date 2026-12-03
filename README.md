@@ -3,8 +3,8 @@
 A regular Discord bot (bot token, discord.js v14) that DMs your promo message to members who **opted in**, with:
 
 - **Server ID**: works in the server set in `GUILD_ID`
-- **Opt-in role**: only members who clicked *Subscribe* get messages
-- **Blocked role**: members with it are always skipped
+- **Opt-in roles**: comma-separated role IDs in `OPTIN_ROLE_ID` (or `OPTIN_ROLE_IDS`); members with any of these roles are messaged, and clicking *Subscribe* assigns the first role in the list
+- **Blocked roles**: comma-separated role IDs in `BLOCKED_ROLE_ID` (or `BLOCKED_ROLE_IDS`); takes priority over opt-in roles so members with any blocked role are always skipped and cannot subscribe
 - **Priority role**: members with it are messaged first
 - **Delay**: a set wait between messages (`DELAY_SECONDS`, or per campaign)
 - **Unsubscribe button** under every DM

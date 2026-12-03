@@ -2,4 +2,4 @@ Hey {username}! 👋
 
 Thanks for subscribing to updates from **{server}**.
 
-Write your announcement here. You can use several lines, links, and Discord markdown.
+This is a Discord bot marketing Test

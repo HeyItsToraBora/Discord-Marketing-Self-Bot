@@ -8,20 +8,31 @@ const {
 const { writeReport } = require('./report');
 
 // ---------- config ----------
+function parseRoleIds(...values) {
+  return [...new Set(
+    values
+      .flatMap((v) => String(v || '').split(','))
+      .map((s) => s.trim())
+      .filter(Boolean),
+  )];
+}
+
 const cfg = {
-  token: process.env.DISCORD_TOKEN,
-  guildId: process.env.GUILD_ID,
-  optInRoleId: process.env.OPTIN_ROLE_ID,
-  blockedRoleId: process.env.BLOCKED_ROLE_ID || null,
-  priorityRoleId: process.env.PRIORITY_ROLE_ID || null,
+  token: process.env.DISCORD_TOKEN?.trim(),
+  guildId: process.env.GUILD_ID?.trim(),
+  optInRoleIds: parseRoleIds(process.env.OPTIN_ROLE_IDS, process.env.OPTIN_ROLE_ID),
+  blockedRoleIds: parseRoleIds(process.env.BLOCKED_ROLE_IDS, process.env.BLOCKED_ROLE_ID),
+  priorityRoleId: process.env.PRIORITY_ROLE_ID?.trim() || null,
   delayMs: Math.max(1, Number(process.env.DELAY_SECONDS || 30)) * 1000,
   messageFile: path.resolve(__dirname, '..', process.env.MESSAGE_FILE || 'message.txt'),
 };
-for (const key of ['token', 'guildId', 'optInRoleId']) {
-  if (!cfg[key]) {
-    console.error(`Missing required setting: ${key}. Copy .env.example to .env and fill it in.`);
-    process.exit(1);
-  }
+const missing = [];
+if (!cfg.token) missing.push('token (DISCORD_TOKEN)');
+if (!cfg.guildId) missing.push('guildId (GUILD_ID)');
+if (!cfg.optInRoleIds.length) missing.push('optInRoleIds (OPTIN_ROLE_ID)');
+if (missing.length) {
+  console.error(`Missing required setting(s): ${missing.join(', ')}. Copy .env.example to .env and fill it in.`);
+  process.exit(1);
 }
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
@@ -29,6 +40,7 @@ const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBit
 // ---------- helpers ----------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => new Date().toISOString();
+const hasAnyRole = (member, roleIds) => roleIds.some((id) => member.roles.cache.has(id));
 
 function render(template, member, guild) {
   return template
@@ -71,8 +83,9 @@ async function runCampaign({ guild, channel, startedBy, delayMs, dryRun, limit }
   for (const m of members.values()) {
     if (m.user.bot) { run.stats.bots++; continue; }
     const tag = m.user.tag;
-    if (cfg.blockedRoleId && m.roles.cache.has(cfg.blockedRoleId)) { run.blocked.push({ id: m.id, tag }); continue; }
-    if (!m.roles.cache.has(cfg.optInRoleId)) { run.stats.notOptedIn++; continue; }
+    // Blocked roles take priority over opt-in roles
+    if (hasAnyRole(m, cfg.blockedRoleIds)) { run.blocked.push({ id: m.id, tag }); continue; }
+    if (!hasAnyRole(m, cfg.optInRoleIds)) { run.stats.notOptedIn++; continue; }
     run.targets.push({ id: m.id, tag, priority: !!(cfg.priorityRoleId && m.roles.cache.has(cfg.priorityRoleId)), member: m });
   }
   // priority role first, keep stable order otherwise
@@ -155,6 +168,7 @@ const commands = [
 
 client.once('clientReady', async () => {
   console.log(`Logged in as ${client.user.tag}`);
+  console.log(`Loaded ${cfg.optInRoleIds.length} opt-in role(s) (Subscribe assigns ${cfg.optInRoleIds[0]}) and ${cfg.blockedRoleIds.length} blocked role(s).`);
   const guild = await client.guilds.fetch(cfg.guildId).catch(() => null);
   if (!guild) { console.error('Bot is not in GUILD_ID server. Invite it first.'); return; }
   await guild.commands.set(commands);
@@ -170,10 +184,16 @@ client.on('interactionCreate', async (interaction) => {
       const ephemeral = interaction.inGuild() ? { flags: MessageFlags.Ephemeral } : {};
       if (!member) return interaction.reply({ content: "You're not in the server anymore.", ...ephemeral });
       if (interaction.customId === 'optin:join') {
-        await member.roles.add(cfg.optInRoleId, 'Opted in to updates');
+        if (hasAnyRole(member, cfg.blockedRoleIds)) {
+          return interaction.reply({ content: '❌ You cannot subscribe because you have a blocked role.', ...ephemeral });
+        }
+        await member.roles.add(cfg.optInRoleIds[0], 'Opted in to updates');
         return interaction.reply({ content: '✅ Subscribed. You can unsubscribe at any time.', ...ephemeral });
       }
-      await member.roles.remove(cfg.optInRoleId, 'Opted out of updates');
+      const rolesToRemove = cfg.optInRoleIds.filter((id) => member.roles.cache.has(id));
+      if (rolesToRemove.length) {
+        await member.roles.remove(rolesToRemove, 'Opted out of updates');
+      }
       return interaction.reply({ content: "✅ Unsubscribed. You won't get more of these messages.", ...ephemeral });
     }
 

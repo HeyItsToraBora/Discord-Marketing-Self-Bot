@@ -81,7 +81,7 @@ function writeReport(run) {
     run.targets.slice(run.results.length).forEach((t) => lines.push(`- ${escapeCell(t.tag)} (${t.id})${t.priority ? ' [priority]' : ''}`));
   }
   if (run.blocked.length) {
-    lines.push('', `## Skipped: blocked role (${run.blocked.length})`, '');
+    lines.push('', `## Skipped: blocked role(s) (${run.blocked.length})`, '');
     run.blocked.forEach((b) => lines.push(`- ${escapeCell(b.tag)} (${b.id})`));
   }
   fs.writeFileSync(mdPath, lines.join('\n') + '\n');
