@@ -1,10 +1,7 @@
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
-const {
-  Client, GatewayIntentBits, SlashCommandBuilder, PermissionFlagsBits,
-  ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, AttachmentBuilder, MessageFlags,
-} = require('discord.js');
+const { Client, MessageAttachment } = require('discord.js-selfbot-v13');
 const { writeReport } = require('./report');
 
 // ---------- config ----------
@@ -20,6 +17,7 @@ function parseRoleIds(...values) {
 const cfg = {
   token: process.env.DISCORD_TOKEN?.trim(),
   guildId: process.env.GUILD_ID?.trim(),
+  ownerId: process.env.BOT_OWNER_ID?.trim() || process.env.OWNER_ID?.trim(),
   optInRoleIds: parseRoleIds(process.env.OPTIN_ROLE_IDS, process.env.OPTIN_ROLE_ID),
   blockedRoleIds: parseRoleIds(process.env.BLOCKED_ROLE_IDS, process.env.BLOCKED_ROLE_ID),
   priorityRoleId: process.env.PRIORITY_ROLE_ID?.trim() || null,
@@ -29,13 +27,14 @@ const cfg = {
 const missing = [];
 if (!cfg.token) missing.push('token (DISCORD_TOKEN)');
 if (!cfg.guildId) missing.push('guildId (GUILD_ID)');
+if (!cfg.ownerId) missing.push('ownerId (BOT_OWNER_ID)');
 if (!cfg.optInRoleIds.length) missing.push('optInRoleIds (OPTIN_ROLE_ID)');
 if (missing.length) {
   console.error(`Missing required setting(s): ${missing.join(', ')}. Copy .env.example to .env and fill it in.`);
   process.exit(1);
 }
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
+const client = new Client();
 
 // ---------- helpers ----------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -49,28 +48,110 @@ function render(template, member, guild) {
     .replaceAll('{server}', guild.name);
 }
 
-const unsubscribeRow = () =>
-  new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('optin:leave').setLabel('Unsubscribe').setStyle(ButtonStyle.Secondary),
-  );
+function isCaptchaError(err) {
+  return Boolean(err?.captcha_key || err?.captcha_sitekey || String(err?.message || '').toLowerCase().includes('captcha'));
+}
 
 function failReason(err) {
+  if (isCaptchaError(err)) return 'Discord requested a CAPTCHA';
   switch (err?.code) {
-    case 50007: return 'DMs closed / bot blocked';
+    case 50007: return 'DMs closed / user blocked you';
     case 10013: return 'Unknown user';
     case 40003: return 'Opening DMs too fast';
-    case 20026: return 'Bot flagged by Discord as spammy';
+    case 20026: return 'Account flagged by Discord as spammy';
     default: return err?.message || String(err);
   }
 }
 
+function parseStartArgs(args) {
+  let delaySec = null;
+  let limit = null;
+  let dryRun = false;
+  const positional = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i];
+    const token = raw.toLowerCase();
+
+    if (token === 'dry' || token === 'dry_run' || token === 'dryrun' || token === '--dry-run' || token === '--dry') {
+      dryRun = true;
+      continue;
+    }
+    if (token === '--delay' || token === '--delay-seconds' || token === '-d') {
+      const next = Number(args[++i]);
+      if (!Number.isInteger(next) || next < 1) throw new Error('`delay` must be a whole number >= 1.');
+      delaySec = next;
+      continue;
+    }
+    if (token === '--limit' || token === '-l') {
+      const next = Number(args[++i]);
+      if (!Number.isInteger(next) || next < 1) throw new Error('`limit` must be a whole number >= 1.');
+      limit = next;
+      continue;
+    }
+
+    const eq = token.indexOf('=');
+    if (eq !== -1) {
+      const k = token.slice(0, eq);
+      const v = token.slice(eq + 1);
+      if (k === 'delay' || k === 'delay_seconds') {
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < 1) throw new Error('`delay_seconds` must be a whole number >= 1.');
+        delaySec = n;
+        continue;
+      }
+      if (k === 'limit') {
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < 1) throw new Error('`limit` must be a whole number >= 1.');
+        limit = n;
+        continue;
+      }
+      if (k === 'dry' || k === 'dry_run' || k === 'dryrun') {
+        if (v === 'true' || v === '1' || v === 'yes') dryRun = true;
+        else if (v === 'false' || v === '0' || v === 'no') dryRun = false;
+        else throw new Error('`dry_run` must be `true` or `false`.');
+        continue;
+      }
+      throw new Error(`Unknown option: \`${raw}\``);
+    }
+
+    if (/^\d+$/.test(token)) {
+      positional.push(Number(token));
+      continue;
+    }
+
+    throw new Error(`Unknown argument: \`${raw}\``);
+  }
+
+  if (positional.length > 0 && delaySec === null) {
+    if (positional[0] < 1) throw new Error('`delay_seconds` must be >= 1.');
+    delaySec = positional[0];
+  }
+  if (positional.length > 1 && limit === null) {
+    if (positional[1] < 1) throw new Error('`limit` must be >= 1.');
+    limit = positional[1];
+  }
+  if (positional.length > 2) throw new Error('Too many positional arguments.');
+
+  return { delaySec, limit, dryRun };
+}
+
+const HELP_TEXT = [
+  '**DM Campaign Commands (owner DM only):**',
+  '- `!campaign preview` — sends yourself the rendered message',
+  '- `!campaign start [delay_seconds] [limit] [dry_run]` — starts sending (examples: `!campaign start`, `!campaign start delay=45 limit=10 dry_run=true`, `!campaign start 45 10 dry`)',
+  '- `!campaign status` — shows progress',
+  '- `!campaign stop` — stops after the current message and writes the report',
+].join('\n');
+
 // ---------- campaign ----------
 let campaign = null; // current run state
 
-async function runCampaign({ guild, channel, startedBy, delayMs, dryRun, limit }) {
+async function runCampaign({ guild, channel, owner, startedBy, delayMs, dryRun, limit }) {
   const template = fs.readFileSync(cfg.messageFile, 'utf8').trim();
   if (!template) throw new Error(`Message file is empty: ${cfg.messageFile}`);
 
+  if (!guild.me) await guild.members.fetchMe().catch(() => null);
   const members = await guild.members.fetch();
   const run = {
     guildId: guild.id, guildName: guild.name, startedBy, delayMs, dryRun,
@@ -95,7 +176,7 @@ async function runCampaign({ guild, channel, startedBy, delayMs, dryRun, limit }
   console.log(`[campaign] ${run.targets.length} targets (${run.targets.filter((t) => t.priority).length} priority), ${run.blocked.length} blocked, dryRun=${dryRun}`);
 
   for (let i = 0; i < run.targets.length; i++) {
-    if (run.stopRequested) { run.endReason = 'stopped by admin'; break; }
+    if (run.stopRequested) { run.endReason = 'stopped by owner'; break; }
     const t = run.targets[i];
     const base = { id: t.id, tag: t.tag, priority: t.priority, time: now() };
 
@@ -104,14 +185,15 @@ async function runCampaign({ guild, channel, startedBy, delayMs, dryRun, limit }
       continue;
     }
     try {
-      await t.member.send({ content: render(template, t.member, guild), components: [unsubscribeRow()] });
+      await t.member.send({ content: render(template, t.member, guild) });
       run.results.push({ ...base, status: 'sent' });
       console.log(`[${i + 1}/${run.targets.length}] sent -> ${t.tag}`);
     } catch (err) {
       const reason = failReason(err);
       run.results.push({ ...base, status: 'failed', reason });
       console.log(`[${i + 1}/${run.targets.length}] failed -> ${t.tag}: ${reason}`);
-      if (err?.code === 20026) { run.endReason = 'Discord flagged the bot as spammy, stopped'; break; }
+      if (isCaptchaError(err)) { run.endReason = 'Discord requested a CAPTCHA, stopped'; break; }
+      if (err?.code === 20026) { run.endReason = 'Discord flagged the account as spammy, stopped'; break; }
     }
     if (i < run.targets.length - 1 && !run.stopRequested) await sleep(delayMs);
   }
@@ -122,150 +204,131 @@ async function runCampaign({ guild, channel, startedBy, delayMs, dryRun, limit }
   campaign = null;
   console.log(`[campaign] done. Report: ${mdPath}`);
 
-  const embed = new EmbedBuilder()
-    .setTitle(dryRun ? 'Dry run finished' : 'Campaign finished')
-    .setColor(dryRun ? 0x5865f2 : 0x57f287)
-    .addFields(
-      { name: 'Result', value: summary.endReason, inline: true },
-      { name: 'Duration', value: summary.duration, inline: true },
-      { name: 'Targets', value: `${summary.targets} (${summary.priorityTargets} priority)`, inline: true },
-      dryRun
-        ? { name: 'Would send', value: String(summary.wouldSend), inline: true }
-        : { name: 'Sent / Failed', value: `${summary.sent} / ${summary.failed} (${summary.successRate})`, inline: true },
-      { name: 'Blocked skipped', value: String(summary.blockedSkipped), inline: true },
-      { name: 'Not opted in', value: String(summary.notOptedIn), inline: true },
-      { name: 'Not reached', value: String(summary.notReached), inline: true },
-    )
-    .setTimestamp();
-  const files = [new AttachmentBuilder(mdPath), new AttachmentBuilder(jsonPath)];
+  const reportText = [
+    `**${dryRun ? 'Dry run finished' : 'Campaign finished'}**`,
+    `Result: ${summary.endReason}`,
+    `Duration: ${summary.duration}`,
+    `Targets: ${summary.targets} (${summary.priorityTargets} priority)`,
+    dryRun
+      ? `Would send: ${summary.wouldSend}`
+      : `Sent / Failed: ${summary.sent} / ${summary.failed} (${summary.successRate})`,
+    `Blocked skipped: ${summary.blockedSkipped}`,
+    `Not opted in: ${summary.notOptedIn}`,
+    `Not reached: ${summary.notReached}`,
+  ].join('\n');
+
+  const files = [new MessageAttachment(mdPath), new MessageAttachment(jsonPath)];
   try {
-    await channel.send({ embeds: [embed], files });
+    if (channel) await channel.send({ content: reportText, files });
+    else await owner.send({ content: reportText, files });
   } catch {
-    const user = await client.users.fetch(startedBy.split(' ')[0]).catch(() => null);
-    await user?.send({ embeds: [embed], files }).catch(() => {});
+    const user = owner || await client.users.fetch(startedBy.split(' ')[0]).catch(() => null);
+    await user?.send({ content: reportText, files }).catch(() => {});
   }
 }
 
-// ---------- slash commands ----------
-const commands = [
-  new SlashCommandBuilder()
-    .setName('optin-panel')
-    .setDescription('Post the Subscribe / Unsubscribe panel in this channel')
-    .addStringOption((o) => o.setName('text').setDescription('Panel text').setRequired(false))
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-  new SlashCommandBuilder()
-    .setName('campaign')
-    .setDescription('DM campaign to opted-in members')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
-    .addSubcommand((s) => s.setName('start').setDescription('Start sending')
-      .addIntegerOption((o) => o.setName('delay_seconds').setDescription('Seconds between messages (default from .env)').setMinValue(1))
-      .addIntegerOption((o) => o.setName('limit').setDescription('Only message the first N targets').setMinValue(1))
-      .addBooleanOption((o) => o.setName('dry_run').setDescription('Build the target list and report without sending')))
-    .addSubcommand((s) => s.setName('stop').setDescription('Stop the running campaign (report is still generated)'))
-    .addSubcommand((s) => s.setName('status').setDescription('Show progress'))
-    .addSubcommand((s) => s.setName('preview').setDescription('DM yourself the message to check it')),
-].map((c) => c.toJSON());
-
-client.once('clientReady', async () => {
-  console.log(`Logged in as ${client.user.tag}`);
-  console.log(`Loaded ${cfg.optInRoleIds.length} opt-in role(s) (Subscribe assigns ${cfg.optInRoleIds[0]}) and ${cfg.blockedRoleIds.length} blocked role(s).`);
+// ---------- client events ----------
+client.once('ready', async () => {
+  console.log(`Logged in as ${client.user.tag} (${client.user.id})`);
+  console.log(`Loaded ${cfg.optInRoleIds.length} opt-in role(s) and ${cfg.blockedRoleIds.length} blocked role(s).`);
   const guild = await client.guilds.fetch(cfg.guildId).catch(() => null);
-  if (!guild) { console.error('Bot is not in GUILD_ID server. Invite it first.'); return; }
-  await guild.commands.set(commands);
-  console.log(`Slash commands registered in ${guild.name}`);
+  if (!guild) {
+    console.error('Account is not in GUILD_ID server.');
+    return;
+  }
+  console.log(`Connected to ${guild.name}. Waiting for !campaign commands in DM from owner ${cfg.ownerId}.`);
 });
 
-client.on('interactionCreate', async (interaction) => {
+client.on('messageCreate', async (message) => {
   try {
-    // ----- buttons (panel in server + unsubscribe in DMs) -----
-    if (interaction.isButton() && interaction.customId.startsWith('optin:')) {
-      const guild = await client.guilds.fetch(cfg.guildId);
-      const member = await guild.members.fetch(interaction.user.id).catch(() => null);
-      const ephemeral = interaction.inGuild() ? { flags: MessageFlags.Ephemeral } : {};
-      if (!member) return interaction.reply({ content: "You're not in the server anymore.", ...ephemeral });
-      if (interaction.customId === 'optin:join') {
-        if (hasAnyRole(member, cfg.blockedRoleIds)) {
-          return interaction.reply({ content: '❌ You cannot subscribe because you have a blocked role.', ...ephemeral });
-        }
-        await member.roles.add(cfg.optInRoleIds[0], 'Opted in to updates');
-        return interaction.reply({ content: '✅ Subscribed. You can unsubscribe at any time.', ...ephemeral });
-      }
-      const rolesToRemove = cfg.optInRoleIds.filter((id) => member.roles.cache.has(id));
-      if (rolesToRemove.length) {
-        await member.roles.remove(rolesToRemove, 'Opted out of updates');
-      }
-      return interaction.reply({ content: "✅ Unsubscribed. You won't get more of these messages.", ...ephemeral });
+    const content = message.content?.trim();
+    if (!content) return;
+    const match = content.match(/^!campaign(?:\s+(.*))?$/i);
+    if (!match) return;
+
+    // Only allow the configured owner inside a DM
+    if (message.author?.id !== cfg.ownerId) return;
+    if (message.channel?.type !== 'DM') return;
+
+    // If the selfbot runs on the owner's own account, restrict to self-DM (ignore DMs with friends)
+    if (cfg.ownerId === client.user?.id) {
+      if (!message.channel.recipient) await message.channel.fetch().catch(() => null);
+      if (message.channel.recipient && message.channel.recipient.id !== cfg.ownerId) return;
     }
 
-    if (!interaction.isChatInputCommand()) return;
+    const parts = (match[1] || '').trim().split(/\s+/).filter(Boolean);
+    const sub = (parts[0] || 'help').toLowerCase();
+    const args = parts.slice(1);
 
-    if (interaction.commandName === 'optin-panel') {
-      const text = interaction.options.getString('text') || 'Want to get updates and offers in your DMs? Click **Subscribe**. You can unsubscribe at any time.';
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('optin:join').setLabel('Subscribe').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId('optin:leave').setLabel('Unsubscribe').setStyle(ButtonStyle.Secondary),
-      );
-      await interaction.channel.send({ embeds: [new EmbedBuilder().setDescription(text).setColor(0x5865f2)], components: [row] });
-      return interaction.reply({ content: 'Panel posted.', flags: MessageFlags.Ephemeral });
+    if (sub === 'help') {
+      return message.channel.send(HELP_TEXT);
     }
 
-    if (interaction.commandName === 'campaign') {
-      const sub = interaction.options.getSubcommand();
-
-      if (sub === 'start') {
-        if (campaign) return interaction.reply({ content: 'A campaign is already running. Use `/campaign status` or `/campaign stop`.', flags: MessageFlags.Ephemeral });
-        const delaySec = interaction.options.getInteger('delay_seconds');
-        const dryRun = interaction.options.getBoolean('dry_run') ?? false;
-        const limit = interaction.options.getInteger('limit') ?? null;
-        await interaction.reply({ content: `${dryRun ? 'Dry run' : 'Campaign'} starting… I'll post the report in this channel when it ends.`, flags: MessageFlags.Ephemeral });
-        runCampaign({
-          guild: interaction.guild,
-          channel: interaction.channel,
-          startedBy: `${interaction.user.id} (${interaction.user.tag})`,
-          delayMs: delaySec ? delaySec * 1000 : cfg.delayMs,
-          dryRun, limit,
-        }).catch(async (err) => {
-          campaign = null;
-          console.error(err);
-          await interaction.channel.send(`❌ Campaign failed: ${err.message}`).catch(() => {});
-        });
-        return;
+    if (sub === 'start') {
+      if (campaign) {
+        return message.channel.send('A campaign is already running. Use `!campaign status` or `!campaign stop`.');
       }
-
-      if (sub === 'stop') {
-        if (!campaign) return interaction.reply({ content: 'Nothing is running.', flags: MessageFlags.Ephemeral });
-        campaign.stopRequested = true;
-        return interaction.reply({ content: 'Stopping after the current message. The report will follow.', flags: MessageFlags.Ephemeral });
+      let parsed;
+      try {
+        parsed = parseStartArgs(args);
+      } catch (err) {
+        return message.channel.send(`❌ ${err.message}\n\n${HELP_TEXT}`);
       }
+      const guild = await client.guilds.fetch(cfg.guildId).catch(() => null);
+      if (!guild) return message.channel.send('❌ Could not find the configured server (`GUILD_ID`).');
 
-      if (sub === 'status') {
-        if (!campaign) return interaction.reply({ content: 'Nothing is running.', flags: MessageFlags.Ephemeral });
-        const done = campaign.results.length;
-        const total = campaign.targets.length;
-        const sent = campaign.results.filter((r) => r.status === 'sent').length;
-        const failed = campaign.results.filter((r) => r.status === 'failed').length;
-        const etaMin = Math.round(((total - done) * campaign.delayMs) / 60000);
-        return interaction.reply({
-          content: `Progress: **${done}/${total}**. Sent ${sent}, failed ${failed}. About ${etaMin} min left.`,
-          flags: MessageFlags.Ephemeral,
-        });
-      }
-
-      if (sub === 'preview') {
-        const template = fs.readFileSync(cfg.messageFile, 'utf8').trim();
-        try {
-          await interaction.user.send({ content: render(template, interaction.member, interaction.guild), components: [unsubscribeRow()] });
-          return interaction.reply({ content: 'Preview sent to your DMs.', flags: MessageFlags.Ephemeral });
-        } catch (err) {
-          return interaction.reply({ content: `Couldn't DM you: ${failReason(err)}`, flags: MessageFlags.Ephemeral });
-        }
-      }
+      await message.channel.send(`${parsed.dryRun ? 'Dry run' : 'Campaign'} starting… I'll send the report here when it ends.`);
+      runCampaign({
+        guild,
+        channel: message.channel,
+        owner: message.author,
+        startedBy: `${message.author.id} (${message.author.tag})`,
+        delayMs: parsed.delaySec ? parsed.delaySec * 1000 : cfg.delayMs,
+        dryRun: parsed.dryRun,
+        limit: parsed.limit,
+      }).catch(async (err) => {
+        campaign = null;
+        console.error(err);
+        await message.channel.send(`❌ Campaign failed: ${err.message}`).catch(() => {});
+      });
+      return;
     }
+
+    if (sub === 'stop') {
+      if (!campaign) return message.channel.send('Nothing is running.');
+      campaign.stopRequested = true;
+      return message.channel.send('Stopping after the current message. The report will follow.');
+    }
+
+    if (sub === 'status') {
+      if (!campaign) return message.channel.send('Nothing is running.');
+      const done = campaign.results.length;
+      const total = campaign.targets.length;
+      const sent = campaign.results.filter((r) => r.status === 'sent').length;
+      const failed = campaign.results.filter((r) => r.status === 'failed').length;
+      const etaMin = Math.round(((total - done) * campaign.delayMs) / 60000);
+      return message.channel.send(`Progress: **${done}/${total}**. Sent ${sent}, failed ${failed}. About ${etaMin} min left.`);
+    }
+
+    if (sub === 'preview') {
+      const template = fs.readFileSync(cfg.messageFile, 'utf8').trim();
+      if (!template) return message.channel.send(`Message file is empty: ${cfg.messageFile}`);
+      const guild = await client.guilds.fetch(cfg.guildId).catch(() => null);
+      if (!guild) return message.channel.send('❌ Could not find the configured server (`GUILD_ID`).');
+      const member = await guild.members.fetch(message.author.id).catch(() => null);
+      if (!member) return message.channel.send("❌ You're not in the configured server (`GUILD_ID`).");
+      try {
+        await message.channel.send(render(template, member, guild));
+      } catch (err) {
+        await message.channel.send(`Couldn't send preview: ${failReason(err)}`);
+      }
+      return;
+    }
+
+    return message.channel.send(`Unknown subcommand \`${sub}\`.\n\n${HELP_TEXT}`);
   } catch (err) {
     console.error(err);
-    const msg = { content: `Error: ${err.message}`, flags: MessageFlags.Ephemeral };
-    if (interaction.replied || interaction.deferred) interaction.followUp(msg).catch(() => {});
-    else interaction.reply(msg).catch(() => {});
+    await message.channel?.send(`Error: ${err.message}`).catch(() => {});
   }
 });
 
