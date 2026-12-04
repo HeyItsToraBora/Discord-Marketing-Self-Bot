@@ -1,10 +1,55 @@
 require('dotenv').config();
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { Client, MessageAttachment } = require('discord.js-selfbot-v13');
 const { writeReport } = require('./report');
+const { createCaptchaSolver } = require('./captcha');
 
 // ---------- config ----------
+function normalizeTotpSecret(raw) {
+  let s = String(raw || '').trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  const fromUri = s.match(/(?:^|[?&])secret=([^&\s]+)/i);
+  if (fromUri) s = decodeURIComponent(fromUri[1]);
+  s = s.replace(/[\s-]+/g, '').replace(/=+$/g, '').toUpperCase();
+  return s || '';
+}
+
+function base32ToBuffer(secret) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = '';
+  for (const c of secret) {
+    const val = alphabet.indexOf(c);
+    if (val === -1) {
+      throw new Error('DISCORD_TOTP_KEY is not valid Base32 (A–Z and 2–7 only).');
+    }
+    bits += val.toString(2).padStart(5, '0');
+  }
+  const bytes = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) {
+    bytes.push(parseInt(bits.slice(i, i + 8), 2));
+  }
+  if (!bytes.length) throw new Error('DISCORD_TOTP_KEY is empty after decoding.');
+  return Buffer.from(bytes);
+}
+
+function generateTotp(secret, epochMs = Date.now()) {
+  const key = base32ToBuffer(secret);
+  const counter = Buffer.alloc(8);
+  counter.writeUInt32BE(Math.floor(epochMs / 1000 / 30), 4);
+  const hmac = crypto.createHmac('sha1', key).update(counter).digest();
+  const offset = hmac[hmac.length - 1] & 0xf;
+  const bin =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(bin % 1_000_000).padStart(6, '0');
+}
+
 function parseRoleIds(...values) {
   return [...new Set(
     values
@@ -24,7 +69,10 @@ const minDelaySec = parseDelaySeconds(process.env.DELAY_MIN_SECONDS, 10);
 const maxDelaySec = parseDelaySeconds(process.env.DELAY_MAX_SECONDS, 30);
 
 const cfg = {
-  token: process.env.DISCORD_TOKEN?.trim(),
+  token: (process.env.DISCORD_TOKEN || '').trim() || null,
+  email: process.env.DISCORD_EMAIL?.trim(),
+  password: process.env.DISCORD_PASSWORD,
+  totpKey: normalizeTotpSecret(process.env.DISCORD_TOTP_KEY || process.env.TOTP_KEY) || null,
   guildId: process.env.GUILD_ID?.trim(),
   ownerId: process.env.BOT_OWNER_ID?.trim() || process.env.OWNER_ID?.trim(),
   optInRoleIds: parseRoleIds(process.env.OPTIN_ROLE_IDS, process.env.OPTIN_ROLE_ID),
@@ -33,9 +81,17 @@ const cfg = {
   delayMinMs: Math.min(minDelaySec, maxDelaySec) * 1000,
   delayMaxMs: Math.max(minDelaySec, maxDelaySec) * 1000,
   messageFile: path.resolve(__dirname, '..', process.env.MESSAGE_FILE || 'message.txt'),
+  tokenFile: path.resolve(__dirname, '..', process.env.TOKEN_FILE || '.token'),
+  captchaKey: (process.env.CAPTCHA_API_KEY || process.env.CAPTCHA_KEY || '').trim() || null,
+  captchaProvider: (process.env.CAPTCHA_PROVIDER || '2captcha').trim() || '2captcha',
+  captchaTimeoutMs: parseDelaySeconds(process.env.CAPTCHA_TIMEOUT_SECONDS, 180) * 1000,
+  captchaPollMs: parseDelaySeconds(process.env.CAPTCHA_POLL_SECONDS, 5) * 1000,
 };
 const missing = [];
-if (!cfg.token) missing.push('token (DISCORD_TOKEN)');
+if (!cfg.token) {
+  if (!cfg.email) missing.push('email (DISCORD_EMAIL)');
+  if (!cfg.password) missing.push('password (DISCORD_PASSWORD)');
+}
 if (!cfg.guildId) missing.push('guildId (GUILD_ID)');
 if (!cfg.ownerId) missing.push('ownerId (BOT_OWNER_ID)');
 if (!cfg.optInRoleIds.length && !cfg.priorityRoleIds.length) missing.push('optInRoleIds (OPTIN_ROLE_ID or PRIORITY_ROLE_ID)');
@@ -44,7 +100,25 @@ if (missing.length) {
   process.exit(1);
 }
 
-const client = new Client();
+let captchaSolver = null;
+if (cfg.captchaKey) {
+  try {
+    captchaSolver = createCaptchaSolver({
+      apiKey: cfg.captchaKey,
+      provider: cfg.captchaProvider,
+      timeoutMs: cfg.captchaTimeoutMs,
+      pollMs: cfg.captchaPollMs,
+    });
+  } catch (err) {
+    console.error(`[captcha] ${err.message}`);
+    process.exit(1);
+  }
+}
+
+const client = new Client({
+  ...(cfg.totpKey ? { TOTPKey: cfg.totpKey } : {}),
+  ...(captchaSolver ? { captchaSolver, captchaRetryLimit: 3 } : {}),
+});
 
 // ---------- helpers ----------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -72,13 +146,129 @@ function isCaptchaError(err) {
 }
 
 function failReason(err) {
-  if (isCaptchaError(err)) return 'Discord requested a CAPTCHA';
+  if (isCaptchaError(err)) {
+    const message = String(err?.message || '');
+    return /^captcha solver failed/i.test(message) ? message : 'Discord requested a CAPTCHA';
+  }
   switch (err?.code) {
     case 50007: return 'DMs closed / user blocked you';
     case 10013: return 'Unknown user';
     case 40003: return 'Opening DMs too fast';
     case 20026: return 'Account flagged by Discord as spammy';
     default: return err?.message || String(err);
+  }
+}
+
+// ---------- token cache / auto re-login ----------
+function readCachedToken() {
+  try {
+    return fs.readFileSync(cfg.tokenFile, 'utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveToken(token) {
+  if (!token) return;
+  try {
+    fs.writeFileSync(cfg.tokenFile, `${token.trim()}\n`, { mode: 0o600 });
+  } catch (err) {
+    console.error(`[auth] failed to save token to ${cfg.tokenFile}:`, err?.message || err);
+  }
+}
+
+function clearCachedToken() {
+  try {
+    fs.unlinkSync(cfg.tokenFile);
+  } catch {
+    // ignore: file may not exist
+  }
+}
+
+// Returns true (valid), false (definitely invalid) or null (could not check, e.g. offline).
+async function validateToken(token) {
+  if (!token) return false;
+  try {
+    const res = await fetch('https://discord.com/api/v9/users/@me', {
+      headers: {
+        Authorization: token,
+        'User-Agent': client.options.http.headers['User-Agent'],
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.status === 401 || res.status === 403) return false;
+    return res.ok ? true : null;
+  } catch (err) {
+    console.warn(`[auth] could not validate token (${err?.message || err}); will try it anyway.`);
+    return null;
+  }
+}
+
+function isUnauthorized(err) {
+  return err?.httpStatus === 401
+    || err?.status === 401
+    || err?.code === 40001
+    || /^401: Unauthorized/i.test(String(err?.message || ''));
+}
+
+function isInvalidTokenError(err) {
+  return isUnauthorized(err)
+    || err?.code === 4004 // gateway close code TOKEN_INVALID
+    || /token.*(invalid|expired)|invalid.*token/i.test(String(err?.message || ''));
+}
+
+let refreshPromise = null;
+async function refreshToken(reason) {
+  if (refreshPromise) return refreshPromise;
+  refreshPromise = (async () => {
+    if (!cfg.email || !cfg.password) {
+      throw new Error('Session is invalid and DISCORD_EMAIL/DISCORD_PASSWORD are not set.');
+    }
+    console.warn(`[auth] regenerating token (${reason})...`);
+    const token = await passwordLoginToken(client, cfg.email, cfg.password, cfg.totpKey);
+    if (!token) throw new Error('Discord did not return a new token.');
+    saveToken(token);
+    client.token = token;
+    console.log('[auth] new token generated and saved.');
+    return token;
+  })().finally(() => {
+    refreshPromise = null;
+  });
+  return refreshPromise;
+}
+
+async function withReauth(label, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isUnauthorized(err)) throw err;
+    console.warn(`[auth] 401 while ${label}; regenerating token and retrying once...`);
+    try {
+      await refreshToken(label);
+    } catch (refreshErr) {
+      const fatal = new Error(`Session expired and re-login failed: ${refreshErr?.message || refreshErr}`);
+      fatal.sessionExpired = true;
+      fatal.cause = refreshErr;
+      throw fatal;
+    }
+    return fn();
+  }
+}
+
+// Logs the gateway in. If the token is rejected, regenerates it once and retries.
+async function connectWithToken(token) {
+  try {
+    await client.login(token);
+    return token;
+  } catch (err) {
+    if (!isInvalidTokenError(err)) throw err;
+    console.warn(`[auth] Discord rejected the token at login (${err?.code || err?.httpStatus || err?.message}); regenerating a new one...`);
+    clearCachedToken();
+    // A failed login destroys the gateway manager; re-enable it before reconnecting.
+    if (client.ws) client.ws.destroyed = false;
+    const fresh = await refreshToken('token rejected at login');
+    await client.login(fresh);
+    return fresh;
   }
 }
 
@@ -213,7 +403,7 @@ async function sendReportMessage({ channel, owner, startedBy, reportText, mdPath
 
   for (const target of targets) {
     try {
-      await target.send({ content: reportText, files: makeReportAttachments(mdPath, jsonPath) });
+      await withReauth('sending report', () => target.send({ content: reportText, files: makeReportAttachments(mdPath, jsonPath) }));
       return;
     } catch (err) {
       console.error(`[campaign] failed to send report with attachments to ${target.id}:`, err?.message || err);
@@ -223,7 +413,7 @@ async function sendReportMessage({ channel, owner, startedBy, reportText, mdPath
   // Fallback: send text-only report if file uploads fail
   for (const target of targets) {
     try {
-      await target.send({ content: `${reportText}\n\n_(Could not attach report files; saved locally as \`${path.basename(mdPath)}\`)_` });
+      await withReauth('sending report', () => target.send({ content: `${reportText}\n\n_(Could not attach report files; saved locally as \`${path.basename(mdPath)}\`)_` }));
       return;
     } catch (err) {
       console.error(`[campaign] failed to send text-only report to ${target.id}:`, err?.message || err);
@@ -236,7 +426,7 @@ async function runCampaign({ guild, channel, owner, startedBy, delayMinMs, delay
   if (!templates.length) throw new Error(`Message file is empty: ${cfg.messageFile}`);
 
   if (!guild.members.me) await guild.members.fetchMe().catch(() => null);
-  const members = await guild.members.fetch();
+  const members = await withReauth('fetching guild members', () => guild.members.fetch());
   const run = {
     guildId: guild.id, guildName: guild.name, startedBy, delayMinMs, delayMaxMs, dryRun,
     startedAt: new Date(), endedAt: null, endReason: 'completed',
@@ -272,14 +462,19 @@ async function runCampaign({ guild, channel, owner, startedBy, delayMinMs, delay
     }
     const template = templates[Math.floor(Math.random() * templates.length)];
     try {
-      await t.member.send({ content: render(template, t.member, guild) });
+      await withReauth('sending DM', () => t.member.send({ content: render(template, t.member, guild) }));
       run.results.push({ ...base, status: 'sent' });
       console.log(`[${i + 1}/${run.targets.length}] sent -> ${t.tag}`);
     } catch (err) {
       const reason = failReason(err);
       run.results.push({ ...base, status: 'failed', reason });
       console.log(`[${i + 1}/${run.targets.length}] failed -> ${t.tag}: ${reason}`);
-      if (isCaptchaError(err)) { run.endReason = 'Discord requested a CAPTCHA, stopped'; break; }
+      if (err?.sessionExpired || isUnauthorized(err)) { run.endReason = 'session expired and token regeneration failed, stopped'; break; }
+      if (isCaptchaError(err)) {
+        if (!captchaSolver) console.log('[captcha] no solver configured; set CAPTCHA_API_KEY in .env to auto-solve.');
+        run.endReason = 'Discord requested a CAPTCHA, stopped';
+        break;
+      }
       if (err?.code === 20026) { run.endReason = 'Discord flagged the account as spammy, stopped'; break; }
     }
     if (i < run.targets.length - 1 && !run.stopRequested) {
@@ -321,6 +516,26 @@ client.once('ready', async () => {
     return;
   }
   console.log(`Connected to ${guild.name}. Waiting for !campaign commands in DM from owner ${cfg.ownerId}.`);
+});
+
+client.on('error', (err) => {
+  console.error('[client] error:', err?.message || err);
+});
+
+// Fired when Discord rejects the session while (re)connecting. Regenerate a token and try to reconnect.
+client.on('invalidated', async () => {
+  console.error('[auth] Discord invalidated the session; regenerating a token...');
+  let token = null;
+  try {
+    token = await refreshToken('gateway session invalidated');
+    if (client.ws) client.ws.destroyed = false;
+    await client.login(token);
+    console.log('[auth] gateway reconnected with the new token.');
+  } catch (err) {
+    // A failed login clears client.token; restore it so REST calls (campaign) keep working.
+    if (token) client.token = token;
+    console.error('[auth] could not reconnect the gateway (REST keeps using the refreshed token):', err?.message || err);
+  }
 });
 
 client.on('messageCreate', async (message) => {
@@ -429,4 +644,119 @@ process.on('SIGINT', () => {
   } else process.exit(0);
 });
 
-client.login(cfg.token);
+async function passwordLoginToken(client, email, password, totpSecret) {
+  const initial = await client.api.auth.login.post({
+    auth: false,
+    versioned: true,
+    data: { gift_code_sku_id: null, login_source: null, undelete: false, login: email, password },
+  });
+
+  if (initial?.token) return initial.token;
+  if (!initial?.ticket) {
+    const keys = initial && typeof initial === 'object' ? Object.keys(initial).join(', ') : String(initial);
+    throw new Error(`Discord did not return a session token or 2FA ticket (response fields: ${keys || 'none'}).`);
+  }
+
+  // Secret-free diagnostics: tells us whether Discord still thinks MFA is enabled.
+  const flags = ['mfa', 'totp', 'sms', 'webauthn', 'captcha', 'suspended', 'login_instance_id', 'ticket']
+    .filter((key) => initial[key] !== undefined)
+    .map((key) => {
+      const value = initial[key];
+      if (typeof value === 'boolean') return `${key}=${value}`;
+      if (typeof value === 'string') return `${key}=${key === 'ticket' ? 'set' : value}`;
+      return `${key}=set`;
+    });
+  console.warn(`[auth] Discord login response: ${flags.join(', ')}`);
+
+  if (!totpSecret) throw new Error('TOTPKEY_MISSING');
+
+  // Avoid submitting a code that expires while the request is in flight.
+  const remainingSec = 30 - (Math.floor(Date.now() / 1000) % 30);
+  if (remainingSec <= 2) await sleep((remainingSec + 1) * 1000);
+
+  const code = generateTotp(totpSecret, Date.now());
+  const totpBody = {
+    gift_code_sku_id: null,
+    login_source: null,
+    code,
+    ticket: initial.ticket,
+  };
+  if (initial.login_instance_id) totpBody.login_instance_id = initial.login_instance_id;
+
+  const totp = await client.api.auth.mfa.totp.post({
+    auth: false,
+    versioned: true,
+    data: totpBody,
+  });
+  if (totp?.token) return totp.token;
+  throw new Error('Discord did not return a session token after 2FA.');
+}
+
+(async () => {
+  try {
+    if (cfg.totpKey) {
+      if (/^\d{6}$/.test(cfg.totpKey)) {
+        console.warn('DISCORD_TOTP_KEY looks like a 6-digit login code. Put the Base32 2FA setup key from Discord (Authenticator App → View Secret / Backup), not a code from the app.');
+      }
+      try {
+        base32ToBuffer(cfg.totpKey);
+      } catch (err) {
+        console.warn(`[auth] DISCORD_TOTP_KEY is not valid Base32 (${err.message}); it is only needed if 2FA is enabled.`);
+      }
+
+      // Later REST MFA still uses this. Keep it in sync with Google Authenticator (local clock).
+      client.authenticator.generate = (secret) =>
+        generateTotp(normalizeTotpSecret(secret) || cfg.totpKey, Date.now());
+    }
+    // Try the explicit token, then a cached token, then email/password.
+    const candidates = [];
+    if (cfg.token) candidates.push({ source: 'DISCORD_TOKEN', token: cfg.token });
+    const cached = readCachedToken();
+    if (cached && cached !== cfg.token) candidates.push({ source: 'cached token', token: cached });
+
+    let token = null;
+    let source = null;
+    for (const candidate of candidates) {
+      const valid = await validateToken(candidate.token);
+      if (valid !== false) {
+        token = candidate.token;
+        source = candidate.source;
+        break;
+      }
+      console.warn(`[auth] ${candidate.source} is invalid or expired; discarding.`);
+      if (candidate.source === 'cached token') clearCachedToken();
+    }
+
+    if (!token) {
+      if (!cfg.email || !cfg.password) {
+        throw new Error('No valid token available and DISCORD_EMAIL/DISCORD_PASSWORD are not set.');
+      }
+      console.log('[auth] logging in with email/password to generate a token...');
+      token = await passwordLoginToken(client, cfg.email, cfg.password, cfg.totpKey);
+      source = 'password login';
+    }
+
+    if (!token) {
+      console.error('Login failed: Discord did not return a session token (check email/password or account verification).');
+      process.exit(1);
+    }
+
+    token = await connectWithToken(token);
+    saveToken(token);
+    console.log(`[auth] logged in using ${source}; token cached in ${path.basename(cfg.tokenFile)}.`);
+  } catch (err) {
+    if (err?.message === 'TOTPKEY_MISSING' || err?.code === 'TOTPKEY_MISSING') {
+      console.error('This account has 2FA enabled. Set DISCORD_TOTP_KEY in .env (your Base32 2FA secret key).');
+    } else if (isCaptchaError(err) || err?.message === 'CAPTCHA_SOLVER_NOT_IMPLEMENTED') {
+      console.error('Discord requested a CAPTCHA during login. Resolve verification in the official Discord client first.');
+    } else if (/two-factor/i.test(err?.message || '')) {
+      console.error(`Login failed: ${err.message}`);
+      console.error('Discord still reports authenticator 2FA on this account (mfa=true, totp=true).');
+      console.error('Disable it in Discord → User Settings → My Account → Remove 2FA (on the same account as DISCORD_EMAIL), then run again.');
+      console.error('Alternatively set DISCORD_TOKEN in .env to a user token from the official Discord client.');
+    } else {
+      console.error('Login failed:', err?.message || err);
+    }
+    process.exit(1);
+  }
+})();

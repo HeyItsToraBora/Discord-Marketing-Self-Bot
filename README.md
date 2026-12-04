@@ -11,6 +11,7 @@ A `discord.js-selfbot-v13` script that DMs your message from your Discord accoun
 - **Multiple messages**: put multiple message variants in `message.txt` separated by `---` on its own line (one is chosen randomly per DM)
 - **Full report** at the end (sent in your DM + saved to `reports/` as `.md` and `.json`)
 - **Dry run**, **limit**, **stop**, **status** and **preview** commands
+- **Optional CAPTCHA solving**: if `CAPTCHA_API_KEY` is set, Discord's hCaptcha is solved automatically (2captcha or CapMonster) and the DM is retried
 
 > **Warning:** Using self-bots violates Discord's Terms of Service and can result in your account being suspended or banned.
 
@@ -23,8 +24,10 @@ A `discord.js-selfbot-v13` script that DMs your message from your Discord accoun
    npm install
    copy .env.example .env      (on Mac/Linux: cp .env.example .env)
    ```
-   Fill in `.env` (`DISCORD_TOKEN` with your user token, `GUILD_ID`, `BOT_OWNER_ID`, `OPTIN_ROLE_ID`, etc.), then write your message in `message.txt`.
+   Fill in `.env` (`DISCORD_EMAIL` and `DISCORD_PASSWORD`; `DISCORD_TOTP_KEY` only if 2FA is still enabled; `GUILD_ID`, `BOT_OWNER_ID`, `OPTIN_ROLE_ID`, etc.), then write your message(s) in `message.txt`.
 4. Start it: `npm start`
+
+On the first run the script logs in, then saves the resulting token to `.token` (gitignored). Later runs reuse that token. If Discord invalidates it at any point — at startup or while running — the script logs in again with email/password, saves the new token, and retries automatically.
 
 ## Usage (owner DM commands)
 
@@ -42,4 +45,6 @@ Placeholders for `message.txt`: `{user}` (mention), `{username}` (display name),
 
 - Members with DMs closed show up in the report as *failed: DMs closed / user blocked you*.
 - Keep the delay reasonable (30s or more). If Discord flags the account as spammy (error 20026) or requests a CAPTCHA, the campaign stops automatically and the report says why.
+- **New accounts get CAPTCHAs on DMs almost immediately.** No code fixes that trust score. Either warm the account up (verify phone/email, chat normally, wait a few days) or configure `CAPTCHA_API_KEY` so the bot can solve it. Using an established account is the other option, but it carries the selfbot ban risk.
+- The cached `.token` file is reused between runs; delete it to force a fresh login. If Discord invalidates the token, the script regenerates and saves a new one without stopping a running campaign.
 - Ctrl+C while a campaign is running stops it cleanly and still writes the report.
