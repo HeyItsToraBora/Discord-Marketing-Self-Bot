@@ -40,7 +40,9 @@ function writeReport(run) {
     duration: fmtDuration(run.endedAt - run.startedAt),
     endReason: run.endReason,
     dryRun: run.dryRun,
-    delaySeconds: run.delayMs / 1000,
+    delaySeconds: run.delayMinMs != null
+      ? (run.delayMinMs === run.delayMaxMs ? run.delayMinMs / 1000 : `${run.delayMinMs / 1000}-${run.delayMaxMs / 1000}`)
+      : run.delayMs / 1000,
     membersScanned: run.stats.scanned,
     botsIgnored: run.stats.bots,
     notOptedIn: run.stats.notOptedIn,

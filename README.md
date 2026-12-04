@@ -6,8 +6,9 @@ A `discord.js-selfbot-v13` script that DMs your message from your Discord accoun
 - **Owner-only DM control**: `!campaign` commands only work in a DM from `BOT_OWNER_ID` (either a DM to the self-bot account, or your own self-DM if `BOT_OWNER_ID` is the same account)
 - **Opt-in roles**: comma-separated role IDs in `OPTIN_ROLE_ID` (or `OPTIN_ROLE_IDS`); members with any of these roles are messaged
 - **Blocked roles**: comma-separated role IDs in `BLOCKED_ROLE_ID` (or `BLOCKED_ROLE_IDS`); takes priority over opt-in roles so members with any blocked role are always skipped
-- **Priority role**: members with it are messaged first
-- **Delay**: a set wait between messages (`DELAY_SECONDS`, or per campaign)
+- **Priority roles**: comma-separated role IDs in `PRIORITY_ROLE_ID` (or `PRIORITY_ROLE_IDS`); included in the target list and messaged first (unless blocked)
+- **Random delay**: random wait between finishing one DM and starting the next (`DELAY_MIN_SECONDS`–`DELAY_MAX_SECONDS`, default `10`–`30`s, or per campaign)
+- **Multiple messages**: put multiple message variants in `message.txt` separated by `---` on its own line (one is chosen randomly per DM)
 - **Full report** at the end (sent in your DM + saved to `reports/` as `.md` and `.json`)
 - **Dry run**, **limit**, **stop**, **status** and **preview** commands
 
@@ -30,12 +31,12 @@ A `discord.js-selfbot-v13` script that DMs your message from your Discord accoun
 | Command | Where | What it does |
 |---|---|---|
 | `!campaign preview` | Owner DM | Sends the rendered message in the DM so you can check it |
-| `!campaign start [delay_seconds] [limit] [dry_run]` | Owner DM | Starts sending. Examples: `!campaign start`, `!campaign start delay=45 limit=10 dry_run=true`, `!campaign start 45 10 dry` |
+| `!campaign start [delay] [limit] [dry_run]` | Owner DM | Starts sending. Examples: `!campaign start`, `!campaign start delay=10-30 limit=10 dry_run=true`, `!campaign start 10-30 10 dry` |
 | `!campaign status` | Owner DM | Shows progress and time left |
 | `!campaign stop` | Owner DM | Stops after the current message. The report is still made |
 | `!campaign help` | Owner DM | Shows command usage |
 
-Placeholders for `message.txt`: `{user}` (mention), `{username}` (display name), `{server}` (server name).
+Placeholders for `message.txt`: `{user}` (mention), `{username}` (display name), `{server}` (server name). To add multiple message variants, separate them with a line containing only `---`.
 
 ## Notes
 
